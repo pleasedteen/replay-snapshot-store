@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snapsnap"
+version = "1.0.0"
+description = "Local content-addressed snapshot repository with log-based rebuildable index"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "Firmware Verification Tools"}]
+dependencies = []
+
+[project.scripts]
+snapsnap = "snapsnap.cli:main"
+
+[tool.setuptools]
+packages = ["snapsnap"]
