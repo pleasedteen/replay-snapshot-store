@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 MAGIC = b"SNAP"
-_HEADER = struct.Struct(">4sII")
+LOG_HEADER = struct.Struct(">4sII")
 MAX_PAYLOAD = 256 * 1024 * 1024  # 256 MiB hard cap keeps torn scans bounded
 
 
@@ -59,13 +59,13 @@ def scan_log(path: Path) -> LogScan:
         return LogScan(events, 0, True)
     with fh:
         while True:
-            header = fh.read(_HEADER.size)
+            header = fh.read(LOG_HEADER.size)
             if not header:
                 break
-            if len(header) < _HEADER.size:
+            if len(header) < LOG_HEADER.size:
                 clean = False
                 break
-            magic, length, expected_crc = _HEADER.unpack(header)
+            magic, length, expected_crc = LOG_HEADER.unpack(header)
             if magic != MAGIC or length > MAX_PAYLOAD:
                 clean = False
                 break
@@ -104,7 +104,7 @@ def reconcile_log(path: Path) -> LogScan:
 def _frame_for(event: dict[str, Any]) -> bytes:
     payload = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     crc = zlib.crc32(payload) & 0xFFFFFFFF
-    return _HEADER.pack(MAGIC, len(payload), crc) + payload
+    return LOG_HEADER.pack(MAGIC, len(payload), crc) + payload
 
 
 def append_event(path: Path, event: dict[str, Any]) -> None:

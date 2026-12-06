@@ -30,7 +30,14 @@ from .errors import (
     CorruptRepositoryError,
     RestoreTargetError,
 )
-from .repo import Repository, FileEntry, VersionInfo, VerifyReport, VerifyFileError
+from .repo import (
+    Repository,
+    FileEntry,
+    VersionInfo,
+    VerifyReport,
+    VerifyFileError,
+    ReadView,
+)
 
 __all__ = [
     "Repository",
@@ -38,6 +45,7 @@ __all__ = [
     "VersionInfo",
     "VerifyReport",
     "VerifyFileError",
+    "ReadView",
     "SnapshotError",
     "RepositoryNotFoundError",
     "VersionNotFoundError",

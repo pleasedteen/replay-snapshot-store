@@ -18,6 +18,7 @@ DIRS = {
     "index": "index",
     "locks": "locks",
     "pins": "pins",
+    "reads": "reads",
 }
 
 LOG_NAME = "append.log"
@@ -36,6 +37,7 @@ class RepoPaths:
         self.index_dir = self.root / DIRS["index"]
         self.locks = self.root / DIRS["locks"]
         self.pins = self.root / DIRS["pins"]
+        self.reads = self.root / DIRS["reads"]
         self.log_file = self.log_dir / LOG_NAME
         self.current = self.index_dir / CURRENT_NAME
         self.format_file = self.root / FORMAT_NAME
@@ -49,6 +51,7 @@ class RepoPaths:
             self.index_dir,
             self.locks,
             self.pins,
+            self.reads,
         ):
             path.mkdir(parents=True, exist_ok=True)
 

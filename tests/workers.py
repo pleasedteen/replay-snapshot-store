@@ -155,3 +155,109 @@ def verify_worker() -> None:
             time.sleep(0.02)
     finally:
         repo.close()
+
+
+def _wait_for(path: Path) -> None:
+    """Block until a barrier file appears (test synchronization primitive)."""
+    deadline = time.time() + 60.0
+    while not path.exists():
+        if time.time() > deadline:
+            raise RuntimeError(f"timed out waiting for barrier {path}")
+        time.sleep(0.02)
+
+
+def restore_reader_worker() -> None:
+    """Open a read view, signal readiness, then restore while others mutate.
+
+    The view (and its read lease) is opened before any barrier is released,
+    so the parent can drive deletes, GC runs and index rebuilds while the
+    restore payload reads are in flight.  The restore must still complete
+    with the exact bytes captured by the fixed manifest.
+    """
+    repo_dir = _env("SNAP_REPO")
+    work = Path(_env("SNAP_WORK"))
+    version_ref = _env("SNAP_VERSION")
+    target = work / "reader-restore"
+    ready = work / "barrier-ready"
+    proceed = work / "barrier-proceed"
+    done = work / "barrier-done"
+    repo = Repository(repo_dir)
+    try:
+        view = repo.read_view(version_ref)
+        ready.write_text("ready")
+        try:
+            _wait_for(proceed)
+            report = view.restore(target)
+            assert report.ok, [
+                f"{e.relpath}:{e.reason}" for e in report.errors
+            ]
+        finally:
+            view.close()
+        done.write_text("done")
+    finally:
+        repo.close()
+
+
+def held_reader_worker() -> None:
+    """Hold a read view (and its lease) open until the parent kills us.
+
+    Used to prove that a ``kill -9`` releases the flock-backed read lease so
+    the next garbage collection can reclaim payloads kept only for this
+    reader.  Signals readiness and then idles inside the open view.
+    """
+    repo_dir = _env("SNAP_REPO")
+    work = Path(_env("SNAP_WORK"))
+    version_ref = _env("SNAP_VERSION")
+    ready = work / "barrier-ready"
+    stop = work / "barrier-stop"
+    repo = Repository(repo_dir)
+    try:
+        with repo.read_view(version_ref) as view:
+            assert not view.closed
+            ready.write_text("ready")
+            while not stop.exists():
+                time.sleep(0.02)
+    finally:
+        repo.close()
+
+
+def cyclic_reader_worker() -> None:
+    """Continuously open fresh views and verify/restore until the deadline.
+
+    Every read must either succeed with intact payloads or cleanly report
+    that its target version vanished between two operations (the delete was
+    committed before this view opened).  Payload-level errors must never
+    occur: GC is bound by read leases.
+    """
+    repo_dir = _env("SNAP_REPO")
+    work = Path(_env("SNAP_WORK"))
+    deadline = time.time() + float(_env("SNAP_DEADLINE_S"))
+    tag = _env("SNAP_TAG")
+    from snapsnap.errors import VersionNotFoundError
+
+    repo = Repository(repo_dir)
+    rounds = 0
+    try:
+        while time.time() < deadline:
+            versions = repo.list_versions()
+            if not versions:
+                time.sleep(0.01)
+                continue
+            info = versions[rounds % len(versions)]
+            try:
+                with repo.read_view(info.version_id) as view:
+                    report = view.verify()
+                    assert report.ok, report.affected_paths()
+                    target = work / f"cyclic-{tag}-{rounds}"
+                    restore = view.restore(target)
+                    assert restore.ok, [
+                        f"{e.relpath}:{e.reason}" for e in restore.errors
+                    ]
+            except VersionNotFoundError:
+                # Another process deleted the version between list and open.
+                pass
+            rounds += 1
+            time.sleep(0.01)
+        assert rounds >= 1, "cyclic reader performed no reads"
+    finally:
+        repo.close()

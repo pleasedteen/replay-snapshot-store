@@ -31,9 +31,11 @@ def main() -> int:
     modules = [a for a in args if not a.startswith("-")] or [
         "tests.test_core",
         "tests.test_gc",
+        "tests.test_read_views",
         "tests.test_rebuild",
         "tests.test_rebuild_linearity",
         "tests.test_concurrency",
+        "tests.test_read_concurrency",
         "tests.test_cli",
     ]
 
