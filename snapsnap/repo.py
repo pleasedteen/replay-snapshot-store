@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 
+from . import compact as compact_mod
 from . import index as index_mod
 from . import objects as objects_mod
 from .errors import (
@@ -482,48 +483,139 @@ class Repository:
 
     # ---------------------------------------------------------------- rebuild
 
-    def rebuild_index(self) -> int:
-        """Rebuild the SQLite index from the event log.
+    def rebuild_index(self, compact: bool = True) -> int:
+        """Rebuild the query index and (by default) compact the metadata.
 
-        Online: other processes may keep committing, deleting and running
-        GC.  Writes are paused only for the final catch-up, whose work is
-        linear in the number of events produced after the bulk build (plus
-        fixed overhead).  A process killed at any point leaves only
-        disposable files; the previously committed index and all versions
-        stay usable.
+        The online protocol mirrors the index rebuild: a short commit-lock
+        snapshot is taken, the expensive work runs without blocking writers,
+        and a final commit-lock section replays only the tail produced in the
+        meantime before atomically switching the pointer.
+
+        With ``compact=True`` (the default, and the behaviour of the
+        ``rebuild`` command) the whole authoritative event stream is folded
+        into one deduplicated ``compact_snapshot`` log frame -- shared path
+        manifests are stored once and deleted versions disappear from the
+        metadata -- the new normalized index is built from that image, all
+        superseded index generations are removed, and payloads no longer
+        referenced (including those of deleted history) are reclaimed via
+        the pin-safe GC path.  A process killed at any point leaves only
+        disposable temp/candidate files; the previous log, pointer and
+        index stay usable, and a retry completes the reclamation.
+
+        Pass ``compact=False`` for the legacy index-only rebuild that leaves
+        the event log untouched.
         """
         with file_lock(self.paths.lock_path("rebuild")):
-            with file_lock(self.paths.lock_path("commit")):
-                scan = reconcile_log(self.paths.log_file)
-                existing = self.paths.list_generations()
-                generation = (existing[-1] + 1) if existing else 1
-                new_db = self.paths.index_db(generation)
+            compact_mod.cleanup_compact_temp_files(self.paths.log_dir)
+            if not compact:
+                return self._rebuild_index_only()
+            return self._compact_and_rebuild()
 
-            # Long phase: build without blocking anyone's writes.
-            index_mod.build_fresh(new_db, scan.events)
-            self._rebuild_delay("after_build")
+    def compact(self) -> int:
+        """Fold duplicate manifests / deleted history and rebuild (alias)."""
+        return self.rebuild_index(compact=True)
 
-            with file_lock(self.paths.lock_path("commit")):
-                # Paused writes: reconcile + replay only the tail.
-                tail_scan = reconcile_log(self.paths.log_file)
-                conn = index_mod.connect_writable(new_db)
-                try:
-                    index_mod.replay(conn, tail_scan.events)
-                    applied = index_mod.get_last_seq(conn)
-                    if applied != tail_scan.last_seq:  # pragma: no cover
-                        raise CorruptRepositoryError("index rebuild lost events")
-                finally:
-                    conn.close()
-                index_mod.write_current(self.paths, generation)
-                index_mod.prune_generations(self.paths, keep=2)
-            self._rebuild_delay("after_swap")
-            # Drop our own stale connection to the previous generation.
+    def _rebuild_index_only(self) -> int:
+        """Legacy online index rebuild without log compaction."""
+        with file_lock(self.paths.lock_path("commit")):
+            scan = reconcile_log(self.paths.log_file)
+            existing = self.paths.list_generations()
+            generation = (existing[-1] + 1) if existing else 1
+            new_db = self.paths.index_db(generation)
+
+        # Long phase: build without blocking anyone's writes.
+        index_mod.build_fresh(new_db, scan.events)
+        self._rebuild_delay("after_build")
+
+        with file_lock(self.paths.lock_path("commit")):
+            # Paused writes: reconcile + replay only the tail.
+            tail_scan = reconcile_log(self.paths.log_file)
+            conn = index_mod.connect_writable(new_db)
+            try:
+                index_mod.replay(conn, tail_scan.events)
+                applied = index_mod.get_last_seq(conn)
+                if applied != tail_scan.last_seq:  # pragma: no cover
+                    raise CorruptRepositoryError("index rebuild lost events")
+            finally:
+                conn.close()
+            index_mod.write_current(self.paths, generation)
+            index_mod.prune_generations(self.paths, keep=2)
+        self._rebuild_delay("after_swap")
+        # Drop our own stale connection to the previous generation.
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+            self._gen = None
+        self._connect()
+        return generation
+
+    def _compact_and_rebuild(self) -> int:
+        """Crash-safe online log compaction plus compact index rebuild."""
+        paths = self.paths
+
+        # Phase A (brief write pause): snapshot the durable log and the
+        # generation number we will promote.  The state reduction here is
+        # linear in the number of committed file records.
+        with file_lock(paths.lock_path("commit")):
+            scan_a = reconcile_log(paths.log_file)
+            seq_a = scan_a.last_seq
+            state_a = compact_mod.reduce_state(scan_a.events)
+            existing = paths.list_generations()
+            generation = (existing[-1] + 1) if existing else 1
+            new_db = paths.index_db(generation)
+            snapshot_a = compact_mod.build_snapshot_event(seq_a, state_a)
+
+        self._rebuild_delay("after_phase_a")
+
+        # Long phase (no commit lock): build the compact candidate index.
+        # Other processes keep saving and deleting against the old
+        # generation and the old log.
+        index_mod.build_fresh(new_db, [snapshot_a])
+        self._rebuild_delay("after_build")
+
+        # Phase B (brief write pause): catch up the tail, fold the complete
+        # stream into one compact frame, replace the log atomically and
+        # switch the index pointer.  Every mutation below happens while
+        # holding the commit lock, so no acknowledged commit can be missed.
+        with file_lock(paths.lock_path("commit")):
+            scan_b = reconcile_log(paths.log_file)
+            seq_b = scan_b.last_seq
+            conn = index_mod.connect_writable(new_db)
+            try:
+                index_mod.replay(conn, scan_b.events)
+                applied = index_mod.get_last_seq(conn)
+                if applied != seq_b:  # pragma: no cover
+                    raise CorruptRepositoryError("index rebuild lost events")
+            finally:
+                conn.close()
+
+            state_b = compact_mod.reduce_state(scan_b.events)
+            snapshot_b = compact_mod.build_snapshot_event(seq_b, state_b)
+            compact_mod.write_compacted_log(paths.log_file, snapshot_b)
+
+            index_mod.write_current(paths, generation)
+
+            # Close our cached connection to the superseded generation
+            # before unlinking it, then remove every old/candidate index
+            # artifact except the freshly promoted database.
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
                 self._gen = None
-            self._connect()
-            return generation
+            index_mod.prune_index_dir(paths, keep_generation=generation)
+
+        # The pointer and compact log are committed and the write pause is
+        # over; a kill here leaves a fully switched, self-contained repo.
+        self._rebuild_delay("after_swap")
+
+        # Reopen against the promoted compact generation.
+        self._connect()
+
+        # Reclaim payloads that no live version (or active pin) references.
+        # GC replays the NEW compact log and honors in-progress pins, so
+        # saving/deleting processes interleaving with the tidy-up stay safe.
+        self.gc()
+        return generation
 
     # ------------------------------------------------------------- internals
 
@@ -603,22 +695,8 @@ class Repository:
 
     @staticmethod
     def _live_hashes_from_events(events: list[dict]) -> set[str]:
-        """Replay commit/delete events into the live-object hash set."""
-        counts: dict[str, int] = {}
-        version_files: dict[str, list[dict]] = {}
-        for event in events:
-            if event["type"] == "commit":
-                version_files[event["version_id"]] = event["files"]
-                for entry in event["files"]:
-                    counts[entry["hash"]] = counts.get(entry["hash"], 0) + 1
-            elif event["type"] == "delete":
-                for entry in version_files.pop(event["version_id"], ()):
-                    remaining = counts.get(entry["hash"], 0) - 1
-                    if remaining <= 0:
-                        counts.pop(entry["hash"], None)
-                    else:
-                        counts[entry["hash"]] = remaining
-        return set(counts)
+        """Replay commit/delete/compact-snapshot events into live hashes."""
+        return compact_mod.live_hash_set(events)
 
     def _iter_objects(self) -> Iterator[Path]:
         if not self.paths.objects.is_dir():

@@ -127,7 +127,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("repo")
     p.add_argument("--json", action="store_true")
 
-    p = sub.add_parser("rebuild", help="rebuild the search index from metadata")
+    p = sub.add_parser(
+        "rebuild",
+        help="rebuild the search index and compact duplicate/deleted metadata",
+    )
+    p.add_argument("repo")
+    p.add_argument("--json", action="store_true")
+    p.add_argument(
+        "--index-only",
+        action="store_true",
+        help="legacy behaviour: rebuild only the SQLite index, keep the log",
+    )
+    p.add_argument(
+        "--compact",
+        action="store_true",
+        default=True,
+        help="fold duplicate manifests and drop deleted history (default)",
+    )
+
+    p = sub.add_parser(
+        "compact",
+        help="compact manifests and reclaim deleted history (alias of rebuild)",
+    )
     p.add_argument("repo")
     p.add_argument("--json", action="store_true")
     return parser
@@ -217,12 +238,19 @@ def _dispatch(args: argparse.Namespace) -> int:
                 print(_human_gc(report))
             return 0
 
-        if args.command == "rebuild":
-            generation = repo.rebuild_index()
+        if args.command in ("rebuild", "compact"):
+            compact = not getattr(args, "index_only", False)
+            generation = repo.rebuild_index(compact=compact)
             if args.json:
-                _print_json({"generation": generation})
+                _print_json({"generation": generation, "compacted": compact})
             else:
-                print(f"rebuilt index, current generation={generation}")
+                if compact:
+                    print(
+                        f"compacted repository and rebuilt index, "
+                        f"current generation={generation}"
+                    )
+                else:
+                    print(f"rebuilt index, current generation={generation}")
             return 0
 
     finally:
