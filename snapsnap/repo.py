@@ -4,6 +4,13 @@ All public operations are safe to call from multiple processes against the
 same repository root.  Cross-process ordering comes from three flock-based
 locks (commit / rebuild / gc) plus shared-lock transaction pins; see
 ``README.md`` for the full guarantee catalogue.
+
+Memory discipline: every path that scales with the number of files in a
+version (tens of thousands of ~600-byte entries, including extended-Unicode
+relative paths) is implemented as a stream — directory walk, object
+materialization, event framing, log replay, index writes and payload
+verification — so a single process stays within a small, fixed address-space
+budget (the target deployment caps each process at 64 MiB).
 """
 
 from __future__ import annotations
@@ -26,7 +33,16 @@ from .errors import (
     VersionExistsError,
     VersionNotFoundError,
 )
-from .log import append_event, reconcile_log
+from .log import (
+    K_CREATED,
+    K_NAME,
+    K_SEQ,
+    K_TYPE,
+    K_VERSION,
+    append_event,
+    iter_frames,
+    write_commit_frame,
+)
 from .paths import (
     REPO_FORMAT_VERSION,
     RepoPaths,
@@ -40,6 +56,8 @@ REBUILD_DELAY_ENV = "SNAPSNAP_REBUILD_DELAY"
 #: Grace period (seconds) before a tmp file is considered crash garbage.
 TMP_GRACE_ENV = "SNAPSNAP_TMP_GRACE_SECONDS"
 _DEFAULT_TMP_GRACE = 24 * 3600.0
+#: Rows pulled per SQLite cursor fetch on streaming read paths.
+_READ_BATCH = index_mod.WRITE_BATCH
 
 
 @dataclass(frozen=True)
@@ -128,10 +146,9 @@ class Repository:
         fsync_dir(paths.root)
         # Empty log + generation-1 empty index.
         paths.log_file.touch()
-        index_mod.build_fresh(paths.index_db(1), [])
+        index_mod.build_fresh_from_events(paths.index_db(1), [])
         index_mod.write_current(paths, 1)
         return cls(root)
-
     @classmethod
     def exists(cls, root: os.PathLike[str] | str) -> bool:
         try:
@@ -201,13 +218,26 @@ class Repository:
 
         Takes the commit lock so a concurrent rebuild cannot swap the
         CURRENT pointer while we are applying events; if the pointer did
-        change while waiting, the connection is reopened first.
+        change while waiting, the connection is reopened first.  Events are
+        streamed straight from disk into the index, never materialized.
+
+        The log is authoritative.  If the index's sequence watermark is
+        *ahead* of the last fully valid frame, the index reflects a commit
+        whose log frame was torn by a crash (a half-written seal).  Such an
+        index is discarded and rebuilt from the log so the partial version
+        never becomes visible.
         """
         with file_lock(self.paths.lock_path("commit")):
             self._connect()
-            scan = reconcile_log(self.paths.log_file)
+            _, _, log_seq = self._reconcile_locked()
             conn = self._connect()  # rebuild may have swapped generations
-            index_mod.replay(conn, scan.events)
+            if index_mod.get_last_seq(conn) > log_seq:
+                self._rebuild_from_log_locked()
+                conn = self._connect()
+            for _ in index_mod.replay_frames(
+                conn, iter_frames(self.paths.log_file)
+            ):
+                pass
             return index_mod.get_last_seq(conn)
 
     # ------------------------------------------------------------- save/open
@@ -221,6 +251,9 @@ class Repository:
 
         Only regular files are stored.  Symlinks and other special files
         raise :class:`SnapshotError`.  Empty directories are not recorded.
+        The scan streams one file at a time; per-file entries are spooled to
+        a temporary staging file rather than held in memory, so the resident
+        footprint does not grow with the number of files.
         """
         src = Path(source_dir)
         if not src.is_dir():
@@ -229,59 +262,105 @@ class Repository:
             self._validate_name(name)
 
         with transaction_pin(self.paths.pins) as pin:
-            entries: list[FileEntry] = []
-            for relpath, abs_path in self._iter_source_files(src):
-                digest = objects_mod.hash_file(abs_path)
-                # Pin before the object exists, so GC always sees the hash.
-                pin.add(digest)
-                objects_mod.materialize(
-                    self.paths.tmp, self.paths.objects, digest, abs_path
-                )
-                entries.append(
-                    FileEntry(
-                        path=relpath,
-                        hash=digest,
-                        size=abs_path.stat().st_size,
-                    )
-                )
+            staging = self.paths.tmp / f"stage-{os.getpid()}-{os.urandom(6).hex()}.jsonl"
+            created_at = time.time()
+            file_count = 0
+            total_size = 0
+            staging.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                sf = os.open(str(staging), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                try:
+                    for relpath, abs_path in self._iter_source_files(src):
+                        digest = objects_mod.hash_file(abs_path)
+                        # Pin before the object exists, so GC always sees the hash.
+                        pin.add(digest)
+                        objects_mod.materialize(
+                            self.paths.tmp, self.paths.objects, digest, abs_path
+                        )
+                        size = abs_path.stat().st_size
+                        line = json.dumps(
+                            {"path": relpath, "hash": digest, "size": size},
+                            ensure_ascii=False, separators=(",", ":"),
+                        ) + "\n"
+                        os.write(sf, line.encode("utf-8"))
+                        file_count += 1
+                        total_size += size
+                    os.fsync(sf)
+                finally:
+                    os.close(sf)
+                pin.flush()
 
-            with file_lock(self.paths.lock_path("commit")):
-                scan = reconcile_log(self.paths.log_file)
-                seq = scan.last_seq + 1
-                conn = self._connect()
-                if name is not None and self._name_exists(conn, name):
-                    raise VersionExistsError(f"version name already exists: {name}")
-                version_id = self._version_id(seq)
-                event = {
-                    "seq": seq,
-                    "type": "commit",
-                    "version_id": version_id,
-                    "name": name,
-                    "created_at": time.time(),
-                    "files": [
-                        {"path": e.path, "hash": e.hash, "size": e.size}
-                        for e in entries
-                    ],
-                }
-                append_event(self.paths.log_file, event)
-                index_mod.replay(conn, [event])
-        return self.get_version(version_id)
+                with file_lock(self.paths.lock_path("commit")):
+                    _, _, last_seq = self._reconcile_locked()
+                    seq = last_seq + 1
+                    conn = self._connect()
+                    if name is not None and self._name_exists(conn, name):
+                        raise VersionExistsError(
+                            f"version name already exists: {name}"
+                        )
+                    version_id = self._version_id(seq)
+                    event = {
+                        K_SEQ: seq,
+                        K_TYPE: "commit",
+                        K_VERSION: version_id,
+                        K_NAME: name,
+                        K_CREATED: created_at,
+                    }
+                    write_commit_frame(
+                        self.paths.log_file, event, self._staged_entries(staging)
+                    )
+                    # Apply just this one commit straight from the staging spool,
+                    # one file row at a time (no full-log rescan, no materialized
+                    # file list).  Its seq is past the index watermark.
+                    stats = None
+                    single_frame = [
+                        ("commit", event, self._staged_entries(staging))
+                    ]
+                    for kind, _header, got in index_mod.replay_frames(
+                        conn, single_frame
+                    ):
+                        if kind == "commit":
+                            stats = got
+            finally:
+                staging.unlink(missing_ok=True)
+        if stats is None:  # pragma: no cover - framing guarantees the event
+            stats = (file_count, total_size)
+        return VersionInfo(version_id, name, created_at, stats[0], stats[1])
 
     def delete(self, version_ref: str) -> None:
         """Delete a version (id or unique name). Payloads survive until gc()."""
         with file_lock(self.paths.lock_path("commit")):
-            reconcile_log(self.paths.log_file)
+            _, _, last_seq = self._reconcile_locked()
             conn = self._connect()
             version_id = self._resolve_version_id(conn, version_ref)
-            seq = index_mod.get_last_seq(conn) + 1
+            seq = last_seq + 1
             event = {
-                "seq": seq,
-                "type": "delete",
-                "version_id": version_id,
+                K_SEQ: seq,
+                K_TYPE: "delete",
+                K_VERSION: version_id,
                 "deleted_at": time.time(),
             }
             append_event(self.paths.log_file, event)
-            index_mod.replay(conn, [event])
+            for _ in index_mod.replay_frames(conn, [("delete", event, None)]):
+                pass
+
+    def _reconcile_locked(self):
+        # Local alias keeps the locked truncation step explicit at call sites.
+        from .log import scan_status
+        good_end, clean, last_seq = scan_status(self.paths.log_file)
+        if not clean:
+            with open(self.paths.log_file, "r+b") as fh:
+                fh.truncate(good_end)
+                fh.flush()
+                os.fsync(fh.fileno())
+            last_seq = scan_status(self.paths.log_file)[2]
+        return good_end, clean, last_seq
+
+    def _staged_entries(self, staging: Path) -> Iterator[dict]:
+        """Yield staged file entries one line at a time (bounded memory)."""
+        with open(staging, "rb") as fh:
+            for raw in fh:
+                yield json.loads(raw.decode("utf-8"))
 
     # ---------------------------------------------------------------- queries
 
@@ -319,28 +398,35 @@ class Repository:
         ).fetchone()
         if row is None:  # pragma: no cover - resolve already guarantees this
             raise VersionNotFoundError(version_ref)
-        stats = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files WHERE version_id = ?",
-            (version_id,),
-        ).fetchone()
+        file_count, total_size = index_mod.version_stats(conn, version_id)
         return VersionInfo(
             version_id=row[0],
             name=row[1],
             created_at=float(row[2]),
-            file_count=int(stats[0]),
-            total_size=int(stats[1]),
+            file_count=file_count,
+            total_size=total_size,
         )
 
-    def list_files(self, version_ref: str) -> list[FileEntry]:
+    def iter_files(self, version_ref: str) -> Iterator[FileEntry]:
+        """Stream the file entries of one version without fetching all rows."""
         self._catch_up()
         conn = self._connect()
         version_id = self._resolve_version_id(conn, version_ref)
-        rows = conn.execute(
+        cursor = conn.execute(
             "SELECT relpath, object_hash, size FROM files "
             "WHERE version_id = ? ORDER BY relpath",
             (version_id,),
-        ).fetchall()
-        return [FileEntry(path=r[0], hash=r[1], size=int(r[2])) for r in rows]
+        )
+        while True:
+            rows = cursor.fetchmany(_READ_BATCH)
+            if not rows:
+                break
+            for relpath, digest, size in rows:
+                yield FileEntry(path=relpath, hash=digest, size=int(size))
+
+    def list_files(self, version_ref: str) -> list[FileEntry]:
+        """Materialized variant of :meth:`iter_files` for small callers/tests."""
+        return list(self.iter_files(version_ref))
 
     # ----------------------------------------------------------------- verify
 
@@ -349,7 +435,7 @@ class Repository:
 
         Missing or corrupted payloads are reported per affected
         ``version:relative-path``; other versions and intact files remain
-        fully usable.
+        fully usable.  Rows and hashing are streamed in chunks.
         """
         self._catch_up()
         conn = self._connect()
@@ -362,22 +448,26 @@ class Repository:
         report = VerifyReport(checked_versions=0, checked_files=0)
         for version_id in version_ids:
             report.checked_versions += 1
-            rows = conn.execute(
+            cursor = conn.execute(
                 "SELECT relpath, object_hash FROM files "
                 "WHERE version_id = ? ORDER BY relpath",
                 (version_id,),
-            ).fetchall()
-            for relpath, digest in rows:
-                report.checked_files += 1
-                obj = self.paths.object_path(digest)
-                if not obj.is_file():
-                    report.errors.append(
-                        VerifyFileError(version_id, relpath, digest, "missing")
-                    )
-                elif not objects_mod.verify_object(obj, digest):
-                    report.errors.append(
-                        VerifyFileError(version_id, relpath, digest, "corrupt")
-                    )
+            )
+            while True:
+                rows = cursor.fetchmany(_READ_BATCH)
+                if not rows:
+                    break
+                for relpath, digest in rows:
+                    report.checked_files += 1
+                    obj = self.paths.object_path(digest)
+                    if not obj.is_file():
+                        report.errors.append(
+                            VerifyFileError(version_id, relpath, digest, "missing")
+                        )
+                    elif not objects_mod.verify_object(obj, digest):
+                        report.errors.append(
+                            VerifyFileError(version_id, relpath, digest, "corrupt")
+                        )
         return report
 
     # ---------------------------------------------------------------- restore
@@ -404,37 +494,41 @@ class Repository:
         target.mkdir(parents=True, exist_ok=True)
 
         report = RestoreReport(version_id=version_id, target=target, restored_files=0)
-        rows = conn.execute(
+        cursor = conn.execute(
             "SELECT relpath, object_hash, size FROM files "
             "WHERE version_id = ? ORDER BY relpath",
             (version_id,),
-        ).fetchall()
-        for relpath, digest, size in rows:
-            obj = self.paths.object_path(digest)
-            if not obj.is_file():
-                report.errors.append(
-                    VerifyFileError(version_id, relpath, digest, "missing")
-                )
-                continue
-            out = target / relpath
-            if not self._is_within(target, out):  # pragma: no cover - stored safe
-                raise SnapshotError(f"unsafe path in version: {relpath}")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            tmp_out = out.parent / f".{out.name}.restore-{os.getpid()}"
-            try:
-                actual = self._copy_payload(obj, tmp_out, digest)
-                if actual != digest:
+        )
+        while True:
+            rows = cursor.fetchmany(_READ_BATCH)
+            if not rows:
+                break
+            for relpath, digest, size in rows:
+                obj = self.paths.object_path(digest)
+                if not obj.is_file():
                     report.errors.append(
-                        VerifyFileError(version_id, relpath, digest, "corrupt")
+                        VerifyFileError(version_id, relpath, digest, "missing")
                     )
-                    tmp_out.unlink(missing_ok=True)
                     continue
-                os.replace(tmp_out, out)
-                fsync_dir(out.parent)
-            finally:
-                if tmp_out.exists():
-                    tmp_out.unlink(missing_ok=True)
-            report.restored_files += 1
+                out = target / relpath
+                if not self._is_within(target, out):  # pragma: no cover - stored safe
+                    raise SnapshotError(f"unsafe path in version: {relpath}")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                tmp_out = out.parent / f".{out.name}.restore-{os.getpid()}"
+                try:
+                    actual = self._copy_payload(obj, tmp_out, digest)
+                    if actual != digest:
+                        report.errors.append(
+                            VerifyFileError(version_id, relpath, digest, "corrupt")
+                        )
+                        tmp_out.unlink(missing_ok=True)
+                        continue
+                    os.replace(tmp_out, out)
+                    fsync_dir(out.parent)
+                finally:
+                    if tmp_out.exists():
+                        tmp_out.unlink(missing_ok=True)
+                report.restored_files += 1
         return report
 
     # --------------------------------------------------------------------- gc
@@ -442,19 +536,34 @@ class Repository:
     def gc(self) -> GCReport:
         """Free payloads that no committed version and no live backup uses.
 
-        The live-object set is derived by replaying the authoritative log
-        (never from the index, which may be stale mid-rebuild) and unioned
-        with hashes protected by active transaction pins.
+        The live-object set is taken from the index's ``refcounts`` table
+        after the index has been caught up to the durable log (the index is
+        therefore an exact derivative at the GC snapshot), then unioned with
+        hashes protected by active pins.  ``flock`` is not re-entrant on a
+        single descriptor, so the catch-up (which itself takes the commit
+        lock) happens before the GC's own commit-lock section; a final
+        watermark re-check inside that section retries if a commit landed in
+        between.  The refcount scan and object walk are both streaming.
         """
         with file_lock(self.paths.lock_path("gc")):
-            # Reconcile a torn tail while holding the commit lock so the
-            # snapshot below is based on all durable events.
+            # Catch up first; this acquires/releases the commit lock itself,
+            # so it must not run while we already hold that lock.
+            self._catch_up()
             with file_lock(self.paths.lock_path("commit")):
-                scan = reconcile_log(self.paths.log_file)
-            live = self._live_hashes_from_events(scan.events)
+                self._reconcile_locked()
+                conn = self._connect()
+                seq_in_lock = index_mod.get_last_seq(conn)
+            log_seq = self._reconcile_locked()[2]
+            if seq_in_lock != log_seq:
+                # A commit/delete slipped in between; re-run catch-up and
+                # re-enter the locked section before computing liveness.
+                self._catch_up()
+                with file_lock(self.paths.lock_path("commit")):
+                    self._reconcile_locked()
+                    conn = self._connect()
+            protected = set(self._iter_live_hashes(conn))
             from .pins import read_active_pins
-
-            protected = live | read_active_pins(self.paths.pins)
+            protected |= read_active_pins(self.paths.pins)
 
             removed = 0
             freed = 0
@@ -480,7 +589,72 @@ class Repository:
                 swept_tmp_files=swept,
             )
 
+    @staticmethod
+    def _iter_live_hashes(conn: sqlite3.Connection) -> Iterator[str]:
+        cursor = conn.execute(
+            "SELECT object_hash FROM refcounts WHERE refs > 0 ORDER BY object_hash"
+        )
+        while True:
+            rows = cursor.fetchmany(_READ_BATCH)
+            if not rows:
+                break
+            for (object_hash,) in rows:
+                yield object_hash
+
+    @staticmethod
+    def _live_hashes_from_events(events) -> set[str]:
+        """Replay commit/delete events into the live-object hash set.
+
+        Retained as a reference implementation for tests that compare the
+        index against a pure log replay.  Memory here is O(live objects),
+        which is inherent to the returned set; production GC derives the same
+        set directly from the index's ``refcounts`` table instead.
+        """
+        counts: dict[str, int] = {}
+        version_files: dict[str, list[dict]] = {}
+        for event in events:
+            if event["type"] == "commit":
+                version_files[event["version_id"]] = event["files"]
+                for entry in event["files"]:
+                    counts[entry["hash"]] = counts.get(entry["hash"], 0) + 1
+            elif event["type"] == "delete":
+                for entry in version_files.pop(event["version_id"], ()):
+                    remaining = counts.get(entry["hash"], 0) - 1
+                    if remaining <= 0:
+                        counts.pop(entry["hash"], None)
+                    else:
+                        counts[entry["hash"]] = remaining
+        return set(counts)
+
     # ---------------------------------------------------------------- rebuild
+
+    def _rebuild_from_log_locked(self) -> int:
+        """Rebuild a fresh index while the caller already holds commit lock.
+
+        Used by the crash-recovery path in :meth:`_catch_up`, where the log
+        has just been reconciled and no other writer can be appending.  It
+        must not take the commit (or rebuild) lock again: ``flock`` on a
+        single descriptor is not re-entrant.
+        """
+        existing = self.paths.list_generations()
+        generation = (existing[-1] + 1) if existing else 1
+        new_db = self.paths.index_db(generation)
+        # build_fresh already streams every durable frame into the new DB.
+        index_mod.build_fresh(new_db, iter_frames(self.paths.log_file))
+        conn = index_mod.connect_writable(new_db)
+        try:
+            if index_mod.get_last_seq(conn) != self._reconcile_locked()[2]:  # pragma: no cover
+                raise CorruptRepositoryError("crash recovery rebuild lost events")
+        finally:
+            conn.close()
+        index_mod.write_current(self.paths, generation)
+        index_mod.prune_generations(self.paths, keep=2)
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+            self._gen = None
+        self._connect()
+        return generation
 
     def rebuild_index(self) -> int:
         """Rebuild the SQLite index from the event log.
@@ -490,27 +664,31 @@ class Repository:
         linear in the number of events produced after the bulk build (plus
         fixed overhead).  A process killed at any point leaves only
         disposable files; the previously committed index and all versions
-        stay usable.
+        stay usable.  Both build phases stream the log, so memory stays flat
+        even when individual commits contain tens of thousands of files.
         """
         with file_lock(self.paths.lock_path("rebuild")):
             with file_lock(self.paths.lock_path("commit")):
-                scan = reconcile_log(self.paths.log_file)
+                self._reconcile_locked()
                 existing = self.paths.list_generations()
                 generation = (existing[-1] + 1) if existing else 1
                 new_db = self.paths.index_db(generation)
 
             # Long phase: build without blocking anyone's writes.
-            index_mod.build_fresh(new_db, scan.events)
+            index_mod.build_fresh(new_db, iter_frames(self.paths.log_file))
             self._rebuild_delay("after_build")
 
             with file_lock(self.paths.lock_path("commit")):
-                # Paused writes: reconcile + replay only the tail.
-                tail_scan = reconcile_log(self.paths.log_file)
+                # Paused writes: reconcile then replay only the tail, streamed.
+                self._reconcile_locked()
                 conn = index_mod.connect_writable(new_db)
                 try:
-                    index_mod.replay(conn, tail_scan.events)
+                    for _ in index_mod.replay_frames(
+                        conn, iter_frames(self.paths.log_file)
+                    ):
+                        pass
                     applied = index_mod.get_last_seq(conn)
-                    if applied != tail_scan.last_seq:  # pragma: no cover
+                    if applied != self._reconcile_locked()[2]:  # pragma: no cover
                         raise CorruptRepositoryError("index rebuild lost events")
                 finally:
                     conn.close()
@@ -541,8 +719,13 @@ class Repository:
                 pass
 
     def _iter_source_files(self, src: Path) -> Iterator[tuple[str, Path]]:
-        results: list[tuple[str, Path]] = []
+        """Walk *src* lazily, validating each regular file as it is reached.
+
+        Directory entries are sorted per directory for deterministic order;
+        nothing is accumulated across directories.
+        """
         for dirpath, dirnames, filenames in os.walk(src):
+            dirnames.sort()
             for name in sorted(filenames):
                 abs_path = Path(dirpath) / name
                 if abs_path.is_symlink() or not abs_path.is_file():
@@ -551,9 +734,7 @@ class Repository:
                     )
                 relpath = abs_path.relative_to(src).as_posix()
                 self._validate_relpath(relpath)
-                results.append((relpath, abs_path))
-        results.sort(key=lambda item: item[0])
-        yield from results
+                yield relpath, abs_path
 
     @staticmethod
     def _validate_relpath(relpath: str) -> None:
@@ -600,25 +781,6 @@ class Repository:
         if len(row) > 1:
             raise SnapshotError(f"ambiguous version reference: {version_ref}")
         return str(row[0][0])
-
-    @staticmethod
-    def _live_hashes_from_events(events: list[dict]) -> set[str]:
-        """Replay commit/delete events into the live-object hash set."""
-        counts: dict[str, int] = {}
-        version_files: dict[str, list[dict]] = {}
-        for event in events:
-            if event["type"] == "commit":
-                version_files[event["version_id"]] = event["files"]
-                for entry in event["files"]:
-                    counts[entry["hash"]] = counts.get(entry["hash"], 0) + 1
-            elif event["type"] == "delete":
-                for entry in version_files.pop(event["version_id"], ()):
-                    remaining = counts.get(entry["hash"], 0) - 1
-                    if remaining <= 0:
-                        counts.pop(entry["hash"], None)
-                    else:
-                        counts[entry["hash"]] = remaining
-        return set(counts)
 
     def _iter_objects(self) -> Iterator[Path]:
         if not self.paths.objects.is_dir():
