@@ -35,6 +35,7 @@ def main() -> int:
         "tests.test_rebuild_linearity",
         "tests.test_concurrency",
         "tests.test_cli",
+        "tests.test_index_recovery",
     ]
 
     print("=" * 72)
