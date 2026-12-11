@@ -4,6 +4,15 @@ All public operations are safe to call from multiple processes against the
 same repository root.  Cross-process ordering comes from three flock-based
 locks (commit / rebuild / gc) plus shared-lock transaction pins; see
 ``README.md`` for the full guarantee catalogue.
+
+Sequence numbers are always allocated from the authoritative event log
+(never from the derived index), and every index update is checked for a
+strict contiguous progression.  A legacy repository whose index has
+diverged from its log is healed automatically on open by rebuilding from
+the log, which preserves the original version ids and file contents.
+All history-scanning paths stream frames in fixed-size batches, so opening
+or rebuilding a repository keeps a flat memory footprint regardless of the
+total log size.
 """
 
 from __future__ import annotations
@@ -26,7 +35,11 @@ from .errors import (
     VersionExistsError,
     VersionNotFoundError,
 )
-from .log import append_event, reconcile_log
+from .log import (
+    append_event,
+    reconcile_and_iter,
+    reconcile_summary,
+)
 from .paths import (
     REPO_FORMAT_VERSION,
     RepoPaths,
@@ -201,14 +214,66 @@ class Repository:
 
         Takes the commit lock so a concurrent rebuild cannot swap the
         CURRENT pointer while we are applying events; if the pointer did
-        change while waiting, the connection is reopened first.
+        change while waiting, the connection is reopened first.  Sequence
+        numbers are validated against the authoritative log: any gap,
+        duplicate or rewind means a legacy writer left the index behind, so
+        the index is rebuilt from the log instead of silently dropping the
+        affected (fully durable) versions.
         """
         with file_lock(self.paths.lock_path("commit")):
-            self._connect()
-            scan = reconcile_log(self.paths.log_file)
+            # Reconcile a torn tail and learn the log's scalar position
+            # without buffering any event payloads.
+            summary = reconcile_summary(self.paths.log_file)
             conn = self._connect()  # rebuild may have swapped generations
-            index_mod.replay(conn, scan.events)
+            index_last = index_mod.get_last_seq(conn)
+            if not summary.monotonic or index_last > summary.last_seq:
+                # Unrepairable by appending: rebuild from the log.  A legacy
+                # non-monotonic log is folded in physical commit order.
+                self._rebuild_locked(tolerant=not summary.monotonic)
+                conn = self._connect()
+                return index_mod.get_last_seq(conn)
+            if index_last == summary.last_seq:
+                return index_last
+            try:
+                index_mod.replay(
+                    conn,
+                    self._events_after(index_last),
+                )
+            except CorruptRepositoryError:
+                # Defensive: monotonic log but application still disagreed.
+                self._rebuild_locked()
+                conn = self._connect()
             return index_mod.get_last_seq(conn)
+
+    def _events_after(self, start_after: int) -> Iterator[dict]:
+        """Stream durable events whose seq exceeds *start_after*."""
+        for event in reconcile_and_iter(self.paths.log_file):
+            if int(event["seq"]) > start_after:
+                yield event
+
+    def _rebuild_locked(self, tolerant: bool = False) -> None:
+        """Rebuild while the caller already holds the commit lock.
+
+        Uses a distinct generation and swaps CURRENT atomically, mirroring
+        the public rebuild path without re-entering the commit lock.  When
+        *tolerant* is set, events are folded in physical log order even if
+        their sequence numbers are not contiguous (legacy recovery).
+        """
+        existing = self.paths.list_generations()
+        generation = (existing[-1] + 1) if existing else 1
+        new_db = self.paths.index_db(generation)
+        index_mod.build_fresh_stream(
+            new_db,
+            reconcile_and_iter(self.paths.log_file),
+            tolerant=tolerant,
+        )
+        index_mod.write_current(self.paths, generation)
+        index_mod.prune_generations(self.paths, keep=2)
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+            self._gen = None
+        self._connect()
 
     # ------------------------------------------------------------- save/open
 
@@ -246,9 +311,16 @@ class Repository:
                 )
 
             with file_lock(self.paths.lock_path("commit")):
-                scan = reconcile_log(self.paths.log_file)
-                seq = scan.last_seq + 1
+                # The log is the sole authority for the next sequence; this
+                # stays correct even if a stale index lags behind it.
+                summary = reconcile_summary(self.paths.log_file)
+                seq = summary.last_seq + 1
                 conn = self._connect()
+                index_last = index_mod.get_last_seq(conn)
+                if not summary.monotonic or index_last > summary.last_seq:
+                    self._rebuild_locked(tolerant=not summary.monotonic)
+                    conn = self._connect()
+                    index_last = index_mod.get_last_seq(conn)
                 if name is not None and self._name_exists(conn, name):
                     raise VersionExistsError(f"version name already exists: {name}")
                 version_id = self._version_id(seq)
@@ -264,16 +336,27 @@ class Repository:
                     ],
                 }
                 append_event(self.paths.log_file, event)
-                index_mod.replay(conn, [event])
+                try:
+                    index_mod.replay(conn, iter((event,)))
+                except CorruptRepositoryError:
+                    self._rebuild_locked()
         return self.get_version(version_id)
 
     def delete(self, version_ref: str) -> None:
         """Delete a version (id or unique name). Payloads survive until gc()."""
         with file_lock(self.paths.lock_path("commit")):
-            reconcile_log(self.paths.log_file)
+            # Allocate the sequence from the log, exactly like save(), so a
+            # stale index can never make a delete reuse an existing seq and
+            # shadow a durable commit.
+            summary = reconcile_summary(self.paths.log_file)
             conn = self._connect()
+            index_last = index_mod.get_last_seq(conn)
+            if not summary.monotonic or index_last > summary.last_seq:
+                self._rebuild_locked(tolerant=not summary.monotonic)
+                conn = self._connect()
+                index_last = index_mod.get_last_seq(conn)
             version_id = self._resolve_version_id(conn, version_ref)
-            seq = index_mod.get_last_seq(conn) + 1
+            seq = summary.last_seq + 1
             event = {
                 "seq": seq,
                 "type": "delete",
@@ -281,7 +364,10 @@ class Repository:
                 "deleted_at": time.time(),
             }
             append_event(self.paths.log_file, event)
-            index_mod.replay(conn, [event])
+            try:
+                index_mod.replay(conn, iter((event,)))
+            except CorruptRepositoryError:
+                self._rebuild_locked()
 
     # ---------------------------------------------------------------- queries
 
@@ -442,16 +528,18 @@ class Repository:
     def gc(self) -> GCReport:
         """Free payloads that no committed version and no live backup uses.
 
-        The live-object set is derived by replaying the authoritative log
+        The live-object set is derived by streaming the authoritative log
         (never from the index, which may be stale mid-rebuild) and unioned
-        with hashes protected by active transaction pins.
+        with hashes protected by active transaction pins.  The log pass keeps
+        only per-hash reference counts for *live* versions, so its memory use
+        is bounded by the current live set rather than the full history.
         """
         with file_lock(self.paths.lock_path("gc")):
             # Reconcile a torn tail while holding the commit lock so the
             # snapshot below is based on all durable events.
             with file_lock(self.paths.lock_path("commit")):
-                scan = reconcile_log(self.paths.log_file)
-            live = self._live_hashes_from_events(scan.events)
+                events = reconcile_and_iter(self.paths.log_file)
+                live = self._live_hashes_from_events(events)
             from .pins import read_active_pins
 
             protected = live | read_active_pins(self.paths.pins)
@@ -491,26 +579,49 @@ class Repository:
         fixed overhead).  A process killed at any point leaves only
         disposable files; the previously committed index and all versions
         stay usable.
+
+        The whole replay streams frames in fixed-size batches, so a history
+        far larger than the process address space rebuilds with a flat,
+        small resident footprint.
         """
         with file_lock(self.paths.lock_path("rebuild")):
             with file_lock(self.paths.lock_path("commit")):
-                scan = reconcile_log(self.paths.log_file)
+                summary = reconcile_summary(self.paths.log_file)
                 existing = self.paths.list_generations()
                 generation = (existing[-1] + 1) if existing else 1
                 new_db = self.paths.index_db(generation)
 
-            # Long phase: build without blocking anyone's writes.
-            index_mod.build_fresh(new_db, scan.events)
+            # Long phase: build without blocking anyone's writes.  The
+            # iterator and the batched replay never buffer the whole log.
+            # A legacy non-monotonic log is folded in physical commit order.
+            index_mod.build_fresh_stream(
+                new_db,
+                reconcile_and_iter(self.paths.log_file),
+                tolerant=not summary.monotonic,
+            )
             self._rebuild_delay("after_build")
 
             with file_lock(self.paths.lock_path("commit")):
-                # Paused writes: reconcile + replay only the tail.
-                tail_scan = reconcile_log(self.paths.log_file)
+                # Paused writes: reconcile, then replay only the tail events
+                # the bulk build did not see.
+                tail = reconcile_summary(self.paths.log_file)
                 conn = index_mod.connect_writable(new_db)
                 try:
-                    index_mod.replay(conn, tail_scan.events)
                     applied = index_mod.get_last_seq(conn)
-                    if applied != tail_scan.last_seq:  # pragma: no cover
+                    if applied != tail.last_seq:
+                        if tail.monotonic:
+                            # Strict contiguous replay of newer seqs only.
+                            index_mod.replay(
+                                conn, self._events_after(applied)
+                            )
+                        else:
+                            # Legacy log: fold remaining frames in physical
+                            # order, skipping the prefix the bulk build has.
+                            index_mod.replay_stream_tolerant(
+                                conn, self._tail_events(applied)
+                            )
+                        applied = index_mod.get_last_seq(conn)
+                    if applied < tail.last_seq:  # pragma: no cover
                         raise CorruptRepositoryError("index rebuild lost events")
                 finally:
                     conn.close()
@@ -524,6 +635,17 @@ class Repository:
                 self._gen = None
             self._connect()
             return generation
+
+    def _tail_events(self, applied: int) -> Iterator[dict]:
+        """Stream durable events produced after seq *applied*.
+
+        For a non-monotonic (legacy) log, a high-water seq comparison cannot
+        identify already-applied frames, so a monotonically increasing
+        *applied* counter is passed in by the tolerant replayer instead.
+        """
+        for event in reconcile_and_iter(self.paths.log_file):
+            if int(event["seq"]) > applied:
+                yield event
 
     # ------------------------------------------------------------- internals
 
@@ -602,22 +724,31 @@ class Repository:
         return str(row[0][0])
 
     @staticmethod
-    def _live_hashes_from_events(events: list[dict]) -> set[str]:
-        """Replay commit/delete events into the live-object hash set."""
+    def _live_hashes_from_events(events: Iterator[dict]) -> set[str]:
+        """Replay commit/delete events into the live-object hash set.
+
+        Accepts a streaming iterator.  Only the files of currently live
+        versions and a per-hash reference count are retained, so memory is
+        bounded by the live set even when the log spans a long history of
+        deleted versions.
+        """
         counts: dict[str, int] = {}
-        version_files: dict[str, list[dict]] = {}
+        live_files: dict[str, list[dict]] = {}
         for event in events:
             if event["type"] == "commit":
-                version_files[event["version_id"]] = event["files"]
-                for entry in event["files"]:
-                    counts[entry["hash"]] = counts.get(entry["hash"], 0) + 1
+                files = event["files"]
+                live_files[event["version_id"]] = files
+                for entry in files:
+                    digest = entry["hash"]
+                    counts[digest] = counts.get(digest, 0) + 1
             elif event["type"] == "delete":
-                for entry in version_files.pop(event["version_id"], ()):
-                    remaining = counts.get(entry["hash"], 0) - 1
+                for entry in live_files.pop(event["version_id"], ()):
+                    digest = entry["hash"]
+                    remaining = counts.get(digest, 0) - 1
                     if remaining <= 0:
-                        counts.pop(entry["hash"], None)
+                        counts.pop(digest, None)
                     else:
-                        counts[entry["hash"]] = remaining
+                        counts[digest] = remaining
         return set(counts)
 
     def _iter_objects(self) -> Iterator[Path]:

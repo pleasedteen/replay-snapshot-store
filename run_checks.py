@@ -34,6 +34,7 @@ def main() -> int:
         "tests.test_rebuild",
         "tests.test_rebuild_linearity",
         "tests.test_concurrency",
+        "tests.test_legacy_recovery",
         "tests.test_cli",
     ]
 
